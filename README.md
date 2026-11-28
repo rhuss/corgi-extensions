@@ -1,6 +1,6 @@
 # corgi-extensions
 
-Extensions for [Corgi](https://github.com/tals/corgi).
+Extensions for [Corgi](https://github.com/tals/corgi): tricks that customize its UI, and skills for the agents it runs.
 
 ## Tricks
 
@@ -21,3 +21,33 @@ corgi tricks reload
 ```
 
 Corgi watches the linked folder, so a `git pull` takes effect without a reload. Colors are assigned per account and can be changed in **Settings → Tricks** (`prefix i`) or with `corgi tricks palette`.
+
+## Skills
+
+Each folder under `skills/` is one agent skill. They call the `corgi` CLI, so they only work in agents that run inside Corgi.
+
+| Skill | What it does |
+| --- | --- |
+| [corgi-recall](skills/corgi-recall) | Recalls what earlier or other sessions concluded, with sources, and hands a task to the live session that owns an area after you confirm |
+
+### Install in Claude Code
+
+The repository is a plugin marketplace:
+
+```
+/plugin install corgi-extensions --marketplace rhuss/corgi-extensions
+```
+
+On Claude Code before 2.1.275, add the marketplace first with `/plugin marketplace add rhuss/corgi-extensions`, then run `/plugin install corgi-extensions@corgi-extensions`. Get new versions with `/plugin marketplace update corgi-extensions`.
+
+### Install in Codex and Pi
+
+Link a skill into the agent's skills folder:
+
+```sh
+git clone https://github.com/rhuss/corgi-extensions.git
+ln -s "$PWD/corgi-extensions/skills/corgi-recall" ~/.codex/skills/corgi-recall
+ln -s "$PWD/corgi-extensions/skills/corgi-recall" ~/.pi/agent/skills/corgi-recall
+```
+
+Corgi shares these folders across an agent's accounts, so one link covers all of them. A `git pull` updates the skill.

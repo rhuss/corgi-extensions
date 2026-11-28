@@ -1,0 +1,10 @@
+{
+  "name": "corgi-extensions",
+  "version": "0.1.0",
+  "description": "Agent skills for Corgi: recall what other sessions concluded and hand work to the session that owns an area",
+  "author": {
+    "name": "Roland Huß"
+  },
+  "homepage": "https://github.com/rhuss/corgi-extensions",
+  "repository": "https://github.com/rhuss/corgi-extensions"
+}

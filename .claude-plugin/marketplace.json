@@ -1,0 +1,14 @@
+{
+  "name": "corgi-extensions",
+  "owner": {
+    "name": "Roland Huß"
+  },
+  "description": "Skills for Corgi agents",
+  "plugins": [
+    {
+      "name": "corgi-extensions",
+      "source": "./",
+      "description": "Agent skills for Corgi: recall what other sessions concluded and hand work to the session that owns an area"
+    }
+  ]
+}
