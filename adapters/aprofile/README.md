@@ -8,9 +8,11 @@ per flavor (started with `APROFILE_FLAVOR`, so the wrapper applies the flavor's 
 effort). aprofile runs it automatically after every profile change; it never knows Corgi's
 format, and this adapter never runs aprofile.
 
-Requires `jq` and a corgi build with [tals/corgi#273](https://github.com/tals/corgi/pull/273)
-and [#285](https://github.com/tals/corgi/pull/285) (any build from upstream/main after
-2026-12-12; `--readonly` is the flag that needs #285).
+Requires Python 3.9 or later (standard library only) and a `corgi` on `PATH` built with
+[tals/corgi#273](https://github.com/tals/corgi/pull/273) and
+[#285](https://github.com/tals/corgi/pull/285) (any build from upstream/main after 2026-12-12;
+`--readonly` is the flag that needs #285). A shell alias for `corgi` is not enough: the
+adapter runs as a child process and looks `corgi` up on `PATH`.
 
 ## Install
 
@@ -37,8 +39,23 @@ without a settings entry.
 
 - Profiles of harnesses Corgi has no sign-in for (today opencode) are skipped, so one profile
   can never get the whole inventory rejected. Every other marked profile becomes an account
-  keyed `<harness>/<name>`, its label, its wrapper as the absolute command, its yolo, and one
-  launch per flavor with the flavor's label and effective yolo.
+  keyed `<harness>/<name>`, its label, its wrapper as the absolute command, and one launch
+  per flavor.
+- YOLO is written only when aprofile turns it on (`aprofile edit --yolo`, or a flavor's
+  `--yolo`). Then it is fixed in Corgi. An account without it leaves YOLO to Corgi's own
+  launcher toggle, which keeps a local setting; a flavor states YOLO only when it turns it
+  on or turns off its account's.
+- Labels lose a leading harness name, because Corgi already marks each row with the
+  provider's icon. A plain trailing `(group)` becomes `· group`, and flavor rows put the
+  flavor name in front of the group: `Claude Opus (private)` becomes `Opus · private`, and a
+  `deepseek` flavor of `Codex GLM (private)` becomes `deepseek · private`. A label without a
+  trailing group is kept, and its flavor rows read `<flavor> · <label>`; an empty remainder
+  falls back to the profile name. aprofile's own labels stay unchanged.
+- Corgi lists flavor rows after all accounts. To keep a flavor next to its profile, move it
+  once per workspace, for example
+  `corgi launcher move <flavor row> --after "codex/GLM · private" --workspace <id>`
+  (`corgi launcher list --json` shows the row IDs). The order is keyed by provider and folder,
+  so relabeling keeps it.
 - Accounts whose `dir` is not an aprofile profile folder are copied over unchanged, so a push
   never drops what others registered; a hand-registered account for an aprofile folder is
   replaced by the profile's own entry, so the folder never appears twice.
@@ -55,3 +72,11 @@ without a settings entry.
   its account: omission from the document means removal, across pushes.
 - Exits quietly when `corgi` is not installed, so aprofile on another machine without Corgi
   stays silent.
+
+## Tests
+
+Black-box tests run the adapter against a fake `corgi` in a temporary state folder, so they never touch a real Corgi:
+
+```sh
+cd adapters/aprofile && python3 -m unittest -v
+```

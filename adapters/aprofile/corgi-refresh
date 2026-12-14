@@ -1,161 +1,249 @@
-#!/bin/sh
-# corgi-refresh: the aprofile export target adapter for Corgi.
-#
-# Reads aprofile's export document (version 1) on stdin, translates it into
-# Corgi's machine-wide account inventory and pipes it to
-# `corgi account refresh -i - --readonly aprofile`.
-#
-# Settled behavior (brainstorm 008-corgi-account-inventory, revisits through
-# 2026-12-13):
-# - Keeps a copy of its last push at
-#   $XDG_STATE_HOME/corgi-extensions/last-push.corgi.json and compares it with
-#   Corgi's current accounts.json before writing. On drift (you used Corgi's
-#   override and edited there) it prints what the push would overwrite, naming
-#   the aprofile command that would adopt the change, and refuses. Re-run with
-#   --force to push anyway after printing the same diff.
-# - The first push assumes no drift: it pushes, records the baseline and
-#   prints any existing account whose dir is an aprofile profile folder that
-#   it replaces (so the folder never appears twice).
-# - Accounts whose dir is not an aprofile profile folder are copied over
-#   unchanged, so a push never drops what others registered.
-# - Profiles of harnesses Corgi has no sign-in for (today opencode) are
-#   skipped, so one profile can never get the whole inventory rejected.
-# - Exits quietly (0) when corgi is not installed.
-#
-# Requires: jq, and a corgi build with tals/corgi#273 and #285 (any build from
-# upstream/main after 2026-12-12; --readonly needs #285).
+#!/usr/bin/env python3
+"""corgi-refresh: the aprofile export target adapter for Corgi.
 
-set -eu
+Reads aprofile's export document (version 1) on stdin, translates it into
+Corgi's machine-wide account inventory and pipes it to
+`corgi account refresh -i - --readonly aprofile`.
 
-STATE="${XDG_STATE_HOME:-$HOME/.local/state}"
-CORGI_ACCOUNTS="$STATE/corgi/accounts.json"
-LAST_PUSH_DIR="$STATE/corgi-extensions"
-LAST_PUSH="$LAST_PUSH_DIR/last-push.corgi.json"
-# The profile dirs this adapter owns, from the last push. Omission from the
-# document means removal (brainstorm 008), so ownership spans pushes: an
-# account for a dir that is neither in the document nor in this record is not
-# ours and is copied over unchanged.
-OWNED="$LAST_PUSH_DIR/owned.json"
+Behavior (brainstorm 008-corgi-account-inventory, revisits through 2026-12-13):
 
-# The providers Corgi accepts accounts for (those with a sign-in; see corgi's
-# providers/*/signin). aprofile harnesses map 1:1: claude, codex, pi.
-ACCEPTED='["claude", "codex", "pi"]'
+- Keeps a copy of its last push and compares it with Corgi's current
+  accounts.json before writing. On drift (you used Corgi's override and edited
+  there) it prints what the push would overwrite and refuses; --force pushes
+  anyway after printing the same report.
+- The first push assumes no drift: it pushes, records the baseline and names
+  any existing account for an aprofile folder that it replaces.
+- Accounts for folders this adapter does not own are copied over unchanged.
+  Ownership spans pushes (owned.json), so unmarking a profile removes its
+  account: omission from the document means removal.
+- Profiles of harnesses Corgi has no sign-in for (today opencode) are skipped,
+  so one profile can never get the whole inventory rejected.
+- Labels lose a leading harness name, because Corgi marks every row with the
+  provider's icon.
+- Exits quietly (0) when corgi is not on PATH.
 
-command -v corgi >/dev/null 2>&1 || exit 0
-command -v jq >/dev/null 2>&1 || { echo "corgi-refresh: jq is required" >&2; exit 1; }
+Standard library only; runs on Python 3.9 and later.
+"""
 
-FORCE=0
-for arg in "$@"; do
-  case "$arg" in
-    --force) FORCE=1 ;;
-    *) echo "usage: corgi-refresh [--force]" >&2; exit 2 ;;
-  esac
-done
+from __future__ import annotations
 
-doc=$(cat)
-echo "$doc" | jq -e '.version == 1 and (.target | type == "string")' >/dev/null 2>&1 \
-  || { echo "corgi-refresh: stdin is not an aprofile export document (version 1)" >&2; exit 1; }
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
 
-# The current inventory, as Corgi holds it (empty when there is none yet).
-current='{}'
-if [ -f "$CORGI_ACCOUNTS" ]; then
-  current=$(jq -c '{accounts: (.accounts // {})}' "$CORGI_ACCOUNTS" 2>/dev/null || echo '{}')
-fi
+# The providers Corgi accepts accounts for: those with a sign-in (see corgi's
+# providers/*/signin). aprofile harness names map 1:1.
+ACCEPTED = ("claude", "codex", "pi")
 
-# The merged inventory. Every account whose dir this adapter does not own is
-# copied over unchanged; an account for an owned dir is replaced by the
-# profile's own entry, or dropped when the profile is no longer marked
-# (omission means removal). Owned keys are <harness>/<name>. Each flavor
-# becomes a launch named after it, with APROFILE_FLAVOR set and the flavor's
-# effective yolo; the wrapper applies model and effort, so neither is
-# exported. Labels are cleaned to a single line: Corgi rejects control
-# characters in them. The clean uses the Unicode property Cc (C0 controls,
-# DEL, C1) because the jq regex engine mangles backslash-u and backslash-x
-# escapes written inside string literals.
-prev_owned='[]'
-[ -f "$OWNED" ] && prev_owned=$(jq -c . "$OWNED" 2>/dev/null || echo '[]')
-merged=$(jq -nc \
-  --argjson doc "$doc" \
-  --argjson current "$current" \
-  --argjson prevowned "$prev_owned" \
-  --argjson accepted "$ACCEPTED" '
-  def clean: gsub("\\p{Cc}"; " ");
-  def owned_defs:
-    [$doc.profiles[]
-      | .harness as $h
-      | select($accepted | index($h))
-      | ([.flavors[]?
-          | select(.name != "default")
-          | {(.name): {
-              label: (.label | clean),
-              yolo: .yolo,
-              env: [["APROFILE_FLAVOR", .name]]
-            }}] | add // {}) as $launches
-      | {
-          key: (.harness + "/" + .name),
-          dir: .config_dir,
-          def: ({
-            provider: .harness,
-            dir: .config_dir,
-            label: (.label | clean),
-            command: [.wrapper_path],
-            yolo: .yolo
-          } + (if ($launches | length) > 0 then {launches: $launches} else {} end))
-        }];
-  (owned_defs | map(.dir)) as $doc_dirs |
-  (($doc_dirs + $prevowned) | unique) as $owned_dirs |
-  (owned_defs | map({(.key): .def}) | add // {}) as $owned |
-  {
-    accounts:
-      (($current.accounts // {})
-        | to_entries
-        | map((.value.dir // "") as $d
-              | select(($owned_dirs | index($d)) | not))
-        | from_entries)
-      + $owned
-  }
-')
+# How a label may spell the harness at its start; others use the harness name.
+HARNESS_PREFIX = {"claude": r"claude(?:\s+code)?"}
 
-# Drift check: Corgi's current inventory against our own record of the last
-# push. No record means a first push: assume no drift, report replacements.
-if [ -f "$LAST_PUSH" ]; then
-  last_canon=$(jq -Sc . "$LAST_PUSH")
-  current_canon=$(printf '%s' "$current" | jq -Sc .)
-  if [ "$last_canon" != "$current_canon" ]; then
-    echo "corgi-refresh: Corgi's accounts.json changed since the last push (override edits)." >&2
-    echo "The push would overwrite these accounts; adopt each change into aprofile instead:" >&2
-    jq -nr --argjson last "$last_canon" --argjson cur "$current_canon" '
-      (($last.accounts // {} | keys) + ($cur.accounts // {} | keys) | unique) as $keys
-      | $keys[] as $k
-      | ($last.accounts[$k] // null) as $l
-      | ($cur.accounts[$k] // null) as $c
-      | select($l != $c)
-      | "  account \($k)\(if $c == null then ": removed in Corgi" else ": \($c | tojson | .[0:120])" end)
-        (adopt it with aprofile edit/flavor, or re-run corgi-refresh --force to discard)"
-    ' >&2 || true
-    if [ "$FORCE" != 1 ]; then
-      echo "corgi-refresh: refusing; nothing was pushed." >&2
-      exit 1
-    fi
-    echo "corgi-refresh: --force given, pushing anyway." >&2
-  fi
-else
-  replaced=$(jq -nr --argjson cur "$current" --argjson doc "$doc" '
-    [$doc.profiles[].config_dir] as $dirs
-    | (($cur.accounts // {})
-        | to_entries[]
-        | (.value.dir // "") as $d
-        | select($dirs | index($d))
-        | .key)
-  ')
-  if [ -n "$replaced" ]; then
-    echo "corgi-refresh: first push replaces these Corgi-registered accounts for aprofile folders: $(echo "$replaced" | tr '\n' ' ')" >&2
-  fi
-fi
+READONLY_OWNER = "aprofile"
 
-printf '%s\n' "$merged" | corgi account refresh -i - --readonly aprofile
 
-mkdir -p "$LAST_PUSH_DIR"
-printf '%s\n' "$merged" > "$LAST_PUSH"
-jq -nc '[($doc.profiles // [])[] | select(.harness as $h | ($accepted | index($h))) | .config_dir] | unique' \
-  --argjson doc "$doc" --argjson accepted "$ACCEPTED" > "$OWNED"
+def state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base)
+
+
+def warn(message: str) -> None:
+    print(f"corgi-refresh: {message}", file=sys.stderr)
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: Path, value) -> None:
+    """Write atomically, so an interrupted run never leaves half a record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def clean(text: str) -> str:
+    """One line: Corgi rejects control characters in labels."""
+    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in text)
+
+
+def labels(label: str, harness: str, name: str) -> tuple:
+    """The account label and the part flavor rows append after their name.
+
+    Corgi marks every row with the provider's icon, so a leading harness name
+    is dropped. A trailing "(group)" names the group the profile belongs to:
+    "Claude Opus (private)" gives the account "Opus · private" and flavor rows
+    "<flavor> · private". A label without a trailing group keeps its text, and
+    flavor rows read "<flavor> · <label>". An empty label falls back to the
+    profile name.
+    """
+    prefix = HARNESS_PREFIX.get(harness, re.escape(harness))
+    text = re.sub(r"^\s*" + prefix + r"\b\s*", "", clean(label), count=1, flags=re.IGNORECASE).strip()
+    grouped = re.fullmatch(r"([^()]*?)\s*\(([^()]*)\)", text)
+    if grouped and grouped.group(2).strip():
+        front, group = grouped.group(1).strip(), grouped.group(2).strip()
+        return (f"{front} · {group}" if front else group), group
+    text = text or name
+    return text, text
+
+
+def account(profile: dict) -> dict:
+    """One Corgi account for one aprofile profile."""
+    base, suffix = labels(profile.get("label", ""), profile["harness"], profile["name"])
+    # YOLO is written only when aprofile turns it on. An account without it
+    # leaves YOLO to Corgi: its launcher toggle keeps a local setting that the
+    # read-only inventory would otherwise shadow.
+    profile_yolo = bool(profile.get("yolo"))
+    definition = {
+        "provider": profile["harness"],
+        "dir": profile["config_dir"],
+        "label": base,
+        "command": [profile["wrapper_path"]],
+    }
+    if profile_yolo:
+        definition["yolo"] = True
+    # Each flavor is a launch the wrapper starts with APROFILE_FLAVOR; the
+    # wrapper applies model and effort, so neither is exported. "default" is
+    # Corgi's reserved name for the account's own row. A launch inherits the
+    # account's YOLO, so a flavor states it only when it turns YOLO on, or
+    # turns off the YOLO its account has.
+    launches = {}
+    for flavor in profile.get("flavors") or []:
+        if flavor["name"] == "default":
+            continue
+        launch = {"label": f"{flavor['name']} · {suffix}"}
+        flavor_yolo = bool(flavor.get("yolo"))
+        if flavor_yolo or profile_yolo:
+            launch["yolo"] = flavor_yolo
+        launch["env"] = [["APROFILE_FLAVOR", flavor["name"]]]
+        launches[flavor["name"]] = launch
+    if launches:
+        definition["launches"] = launches
+    return definition
+
+
+def accepted_profiles(doc: dict) -> list:
+    return [p for p in doc.get("profiles") or [] if p.get("harness") in ACCEPTED]
+
+
+def build_inventory(doc: dict, current: dict, previously_owned: list) -> dict:
+    """Merge the document into Corgi's current inventory.
+
+    Accounts for folders this adapter owns (in the document or owned by the
+    previous push) are replaced by the document's accounts, which drops the
+    ones whose profile is no longer marked. Every other account is kept.
+    """
+    owned = {f"{p['harness']}/{p['name']}": account(p) for p in accepted_profiles(doc)}
+    owned_dirs = {a["dir"] for a in owned.values()} | set(previously_owned)
+    kept = {
+        key: value
+        for key, value in (current.get("accounts") or {}).items()
+        if value.get("dir", "") not in owned_dirs
+    }
+    return {"accounts": {**kept, **owned}}
+
+
+def drift_report(last: dict, current: dict) -> list:
+    """The accounts Corgi changed since the last push, one line each."""
+    before = last.get("accounts") or {}
+    after = current.get("accounts") or {}
+    lines = []
+    for key in sorted(set(before) | set(after)):
+        if canonical(before.get(key)) == canonical(after.get(key)):
+            continue
+        if key not in after:
+            lines.append(f"  account {key}: removed in Corgi")
+        elif key not in before:
+            lines.append(f"  account {key}: added in Corgi: {canonical(after[key])[:120]}")
+        else:
+            lines.append(f"  account {key}: changed in Corgi: {canonical(after[key])[:120]}")
+    return lines
+
+
+def main(argv: list) -> int:
+    force = False
+    for arg in argv:
+        if arg == "--force":
+            force = True
+        else:
+            print("usage: corgi-refresh [--force]", file=sys.stderr)
+            return 2
+
+    corgi = shutil.which("corgi")
+    if corgi is None:
+        return 0
+
+    try:
+        doc = json.load(sys.stdin)
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("target"), str):
+        warn("stdin is not an aprofile export document (version 1)")
+        return 1
+
+    state = state_dir()
+    accounts_path = state / "corgi" / "accounts.json"
+    last_push_path = state / "corgi-extensions" / "last-push.corgi.json"
+    owned_path = state / "corgi-extensions" / "owned.json"
+
+    raw = load_json(accounts_path, {})
+    current = {"accounts": raw.get("accounts") or {}} if isinstance(raw, dict) else {"accounts": {}}
+    previously_owned = load_json(owned_path, [])
+    inventory = build_inventory(doc, current, previously_owned)
+
+    if last_push_path.exists():
+        last = load_json(last_push_path, {"accounts": {}})
+        report = drift_report(last, current)
+        if report:
+            warn("Corgi's accounts.json changed since the last push (override edits).")
+            warn("The push would overwrite these accounts; adopt each change into aprofile "
+                 "(aprofile edit or aprofile flavor), or re-run with --force to discard it:")
+            print("\n".join(report), file=sys.stderr)
+            if not force:
+                warn("refusing; nothing was pushed.")
+                return 1
+            warn("--force given, pushing anyway.")
+    else:
+        doc_dirs = {p["config_dir"] for p in accepted_profiles(doc)}
+        replaced = sorted(
+            key for key, value in current["accounts"].items() if value.get("dir") in doc_dirs
+        )
+        if replaced:
+            warn("first push replaces these Corgi-registered accounts for aprofile folders: "
+                 + ", ".join(replaced))
+
+    result = subprocess.run(
+        [corgi, "account", "refresh", "-i", "-", "--readonly", READONLY_OWNER],
+        input=json.dumps(inventory, ensure_ascii=False) + "\n",
+        text=True,
+    )
+    if result.returncode != 0:
+        warn(f"corgi account refresh failed (exit {result.returncode}); nothing was recorded.")
+        return result.returncode
+
+    write_json(last_push_path, inventory)
+    write_json(owned_path, sorted({p["config_dir"] for p in accepted_profiles(doc)}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
