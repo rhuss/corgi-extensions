@@ -1,6 +1,14 @@
 # corgi-extensions
 
-Extensions for [Corgi](https://github.com/tals/corgi): tricks that customize its UI, and skills for the agents it runs.
+Extensions for [Corgi](https://github.com/tals/corgi): tricks that customize its UI, skills for the agents it runs, and adapters that feed other tools' exports into it.
+
+## Adapters
+
+Each folder under `adapters/` is one adapter: a command another tool runs with its export document on stdin.
+
+| Adapter | What it does |
+| --- | --- |
+| [aprofile](adapters/aprofile) | Pushes aprofile's export targets into Corgi's account inventory, with refuse-on-drift and per-flavor launcher rows |
 
 ## Tricks
 

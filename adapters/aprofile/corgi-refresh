@@ -1,0 +1,161 @@
+#!/bin/sh
+# corgi-refresh: the aprofile export target adapter for Corgi.
+#
+# Reads aprofile's export document (version 1) on stdin, translates it into
+# Corgi's machine-wide account inventory and pipes it to
+# `corgi account refresh -i - --readonly aprofile`.
+#
+# Settled behavior (brainstorm 008-corgi-account-inventory, revisits through
+# 2026-12-13):
+# - Keeps a copy of its last push at
+#   $XDG_STATE_HOME/corgi-extensions/last-push.corgi.json and compares it with
+#   Corgi's current accounts.json before writing. On drift (you used Corgi's
+#   override and edited there) it prints what the push would overwrite, naming
+#   the aprofile command that would adopt the change, and refuses. Re-run with
+#   --force to push anyway after printing the same diff.
+# - The first push assumes no drift: it pushes, records the baseline and
+#   prints any existing account whose dir is an aprofile profile folder that
+#   it replaces (so the folder never appears twice).
+# - Accounts whose dir is not an aprofile profile folder are copied over
+#   unchanged, so a push never drops what others registered.
+# - Profiles of harnesses Corgi has no sign-in for (today opencode) are
+#   skipped, so one profile can never get the whole inventory rejected.
+# - Exits quietly (0) when corgi is not installed.
+#
+# Requires: jq, and a corgi build with tals/corgi#273 and #285 (any build from
+# upstream/main after 2026-12-12; --readonly needs #285).
+
+set -eu
+
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}"
+CORGI_ACCOUNTS="$STATE/corgi/accounts.json"
+LAST_PUSH_DIR="$STATE/corgi-extensions"
+LAST_PUSH="$LAST_PUSH_DIR/last-push.corgi.json"
+# The profile dirs this adapter owns, from the last push. Omission from the
+# document means removal (brainstorm 008), so ownership spans pushes: an
+# account for a dir that is neither in the document nor in this record is not
+# ours and is copied over unchanged.
+OWNED="$LAST_PUSH_DIR/owned.json"
+
+# The providers Corgi accepts accounts for (those with a sign-in; see corgi's
+# providers/*/signin). aprofile harnesses map 1:1: claude, codex, pi.
+ACCEPTED='["claude", "codex", "pi"]'
+
+command -v corgi >/dev/null 2>&1 || exit 0
+command -v jq >/dev/null 2>&1 || { echo "corgi-refresh: jq is required" >&2; exit 1; }
+
+FORCE=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    *) echo "usage: corgi-refresh [--force]" >&2; exit 2 ;;
+  esac
+done
+
+doc=$(cat)
+echo "$doc" | jq -e '.version == 1 and (.target | type == "string")' >/dev/null 2>&1 \
+  || { echo "corgi-refresh: stdin is not an aprofile export document (version 1)" >&2; exit 1; }
+
+# The current inventory, as Corgi holds it (empty when there is none yet).
+current='{}'
+if [ -f "$CORGI_ACCOUNTS" ]; then
+  current=$(jq -c '{accounts: (.accounts // {})}' "$CORGI_ACCOUNTS" 2>/dev/null || echo '{}')
+fi
+
+# The merged inventory. Every account whose dir this adapter does not own is
+# copied over unchanged; an account for an owned dir is replaced by the
+# profile's own entry, or dropped when the profile is no longer marked
+# (omission means removal). Owned keys are <harness>/<name>. Each flavor
+# becomes a launch named after it, with APROFILE_FLAVOR set and the flavor's
+# effective yolo; the wrapper applies model and effort, so neither is
+# exported. Labels are cleaned to a single line: Corgi rejects control
+# characters in them. The clean uses the Unicode property Cc (C0 controls,
+# DEL, C1) because the jq regex engine mangles backslash-u and backslash-x
+# escapes written inside string literals.
+prev_owned='[]'
+[ -f "$OWNED" ] && prev_owned=$(jq -c . "$OWNED" 2>/dev/null || echo '[]')
+merged=$(jq -nc \
+  --argjson doc "$doc" \
+  --argjson current "$current" \
+  --argjson prevowned "$prev_owned" \
+  --argjson accepted "$ACCEPTED" '
+  def clean: gsub("\\p{Cc}"; " ");
+  def owned_defs:
+    [$doc.profiles[]
+      | .harness as $h
+      | select($accepted | index($h))
+      | ([.flavors[]?
+          | select(.name != "default")
+          | {(.name): {
+              label: (.label | clean),
+              yolo: .yolo,
+              env: [["APROFILE_FLAVOR", .name]]
+            }}] | add // {}) as $launches
+      | {
+          key: (.harness + "/" + .name),
+          dir: .config_dir,
+          def: ({
+            provider: .harness,
+            dir: .config_dir,
+            label: (.label | clean),
+            command: [.wrapper_path],
+            yolo: .yolo
+          } + (if ($launches | length) > 0 then {launches: $launches} else {} end))
+        }];
+  (owned_defs | map(.dir)) as $doc_dirs |
+  (($doc_dirs + $prevowned) | unique) as $owned_dirs |
+  (owned_defs | map({(.key): .def}) | add // {}) as $owned |
+  {
+    accounts:
+      (($current.accounts // {})
+        | to_entries
+        | map((.value.dir // "") as $d
+              | select(($owned_dirs | index($d)) | not))
+        | from_entries)
+      + $owned
+  }
+')
+
+# Drift check: Corgi's current inventory against our own record of the last
+# push. No record means a first push: assume no drift, report replacements.
+if [ -f "$LAST_PUSH" ]; then
+  last_canon=$(jq -Sc . "$LAST_PUSH")
+  current_canon=$(printf '%s' "$current" | jq -Sc .)
+  if [ "$last_canon" != "$current_canon" ]; then
+    echo "corgi-refresh: Corgi's accounts.json changed since the last push (override edits)." >&2
+    echo "The push would overwrite these accounts; adopt each change into aprofile instead:" >&2
+    jq -nr --argjson last "$last_canon" --argjson cur "$current_canon" '
+      (($last.accounts // {} | keys) + ($cur.accounts // {} | keys) | unique) as $keys
+      | $keys[] as $k
+      | ($last.accounts[$k] // null) as $l
+      | ($cur.accounts[$k] // null) as $c
+      | select($l != $c)
+      | "  account \($k)\(if $c == null then ": removed in Corgi" else ": \($c | tojson | .[0:120])" end)
+        (adopt it with aprofile edit/flavor, or re-run corgi-refresh --force to discard)"
+    ' >&2 || true
+    if [ "$FORCE" != 1 ]; then
+      echo "corgi-refresh: refusing; nothing was pushed." >&2
+      exit 1
+    fi
+    echo "corgi-refresh: --force given, pushing anyway." >&2
+  fi
+else
+  replaced=$(jq -nr --argjson cur "$current" --argjson doc "$doc" '
+    [$doc.profiles[].config_dir] as $dirs
+    | (($cur.accounts // {})
+        | to_entries[]
+        | (.value.dir // "") as $d
+        | select($dirs | index($d))
+        | .key)
+  ')
+  if [ -n "$replaced" ]; then
+    echo "corgi-refresh: first push replaces these Corgi-registered accounts for aprofile folders: $(echo "$replaced" | tr '\n' ' ')" >&2
+  fi
+fi
+
+printf '%s\n' "$merged" | corgi account refresh -i - --readonly aprofile
+
+mkdir -p "$LAST_PUSH_DIR"
+printf '%s\n' "$merged" > "$LAST_PUSH"
+jq -nc '[($doc.profiles // [])[] | select(.harness as $h | ($accepted | index($h))) | .config_dir] | unique' \
+  --argjson doc "$doc" --argjson accepted "$ACCEPTED" > "$OWNED"
