@@ -16,7 +16,7 @@ Each folder under `adapters/` is one adapter: a command another tool runs with i
 
 | Trick | What it does |
 | --- | --- |
-| [account-colors](tricks/account-colors) | Colors the sidebar marker of each agent by its account |
+| [account-colors](tricks/account-colors) | Colors the sidebar marker of each agent by its account, using the profile's color for aprofile accounts |
 
 ### Install
 
@@ -28,7 +28,7 @@ ln -s "$PWD/corgi-extensions/tricks/account-colors" "${XDG_CONFIG_HOME:-$HOME/.c
 corgi tricks reload
 ```
 
-Corgi watches the linked folder, so a `git pull` takes effect without a reload. Colors are assigned per account and can be changed in **Settings → Tricks** (`prefix i`) or with `corgi tricks palette`.
+Corgi watches the linked folder, so a `git pull` takes effect without a reload. An account whose folder is an [aprofile](https://github.com/rhuss/aprofile) profile takes that profile's color (`aprofile edit <profile> --color`, effective after `aprofile sync`); other accounts get colors from a palette, which **Settings → Tricks** (`prefix i`) or `corgi tricks palette` can change. Tests: `cd tricks/account-colors && node --test`.
 
 ## Skills
 
