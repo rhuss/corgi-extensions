@@ -109,8 +109,38 @@ class CorgiRefreshTest(unittest.TestCase):
         self.assertEqual(accounts["pi/work"]["launches"]["deep"]["label"], "deep · Work")
         state = self.state / "corgi-extensions"
         self.assertEqual(json.loads((state / "owned.json").read_text()),
-                         ["/profiles/claude/private", "/profiles/codex/enmaas", "/profiles/pi/work"])
+                         ["/profiles/claude/private", "/profiles/codex/enmaas", "/profiles/pi/work/agent"])
         self.assertEqual(json.loads((state / "last-push.corgi.json").read_text())["accounts"], accounts)
+
+    def test_pi_account_is_the_agent_folder(self):
+        """Corgi's Pi folder is PI_CODING_AGENT_DIR, which aprofile keeps at
+        <profile>/agent. A push from before this rule, or a hand-registered
+        account, may still name the profile folder: neither stays behind."""
+        doc = document(profile("pi", "work", "Pi Work"), profile("codex", "work", "Codex Work"))
+        old = {"provider": "pi", "dir": "/profiles/pi/work", "label": "Work", "command": ["/bin/pi-work"]}
+        codex = {"provider": "codex", "dir": "/profiles/codex/work", "label": "Work", "command": ["/bin/codex-work"]}
+        by_hand = {"provider": "pi", "dir": "/profiles/pi/work", "label": "By hand"}
+        want = {"codex/work": codex, "pi/work": {**old, "dir": "/profiles/pi/work/agent"}}
+        state = self.state / "corgi-extensions"
+        for name, before in (("first push", None), ("push after an old one", {"codex/work": codex, "pi/work": old})):
+            with self.subTest(name):
+                if before is None:
+                    self.set_accounts({"pi/mine": by_hand})
+                else:
+                    self.set_accounts(before)
+                    (state / "last-push.corgi.json").write_text(json.dumps({"accounts": before}))
+                    (state / "owned.json").write_text(json.dumps(["/profiles/codex/work", "/profiles/pi/work"]))
+                run = self.run_adapter(doc)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(self.accounts(), want)
+                self.assertEqual(json.loads((state / "owned.json").read_text()),
+                                 ["/profiles/codex/work", "/profiles/pi/work/agent"])
+                if before is None:
+                    self.assertIn("replaces these Corgi-registered accounts for aprofile folders: pi/mine", run.stderr)
+        # Unmarking the profile removes the account at the new folder too.
+        run = self.run_adapter(document(profile("codex", "work", "Codex Work")))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(sorted(self.accounts()), ["codex/work"])
 
     def test_yolo_only_when_aprofile_turns_it_on(self):
         doc = document(

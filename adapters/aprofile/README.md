@@ -41,6 +41,10 @@ without a settings entry.
   can never get the whole inventory rejected. Every other marked profile becomes an account
   keyed `<harness>/<name>`, its label, its wrapper as the absolute command, and one launch
   per flavor.
+- An account's folder is the profile folder, except for Pi: there it is `<profile>/agent`,
+  the folder aprofile's wrapper sets as `PI_CODING_AGENT_DIR`. Corgi installs its Pi extension
+  and runs Pi in the account's folder, so with the profile folder both would miss the
+  profile's real files.
 - YOLO is written only when aprofile turns it on (`aprofile edit --yolo`, or a flavor's
   `--yolo`). Then it is fixed in Corgi. An account without it leaves YOLO to Corgi's own
   launcher toggle, which keeps a local setting; a flavor states YOLO only when it turns it

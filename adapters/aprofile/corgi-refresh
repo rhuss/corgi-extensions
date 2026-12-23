@@ -44,6 +44,12 @@ ACCEPTED = ("claude", "codex", "pi")
 # How a label may spell the harness at its start; others use the harness name.
 HARNESS_PREFIX = {"claude": r"claude(?:\s+code)?"}
 
+# Where a profile keeps the folder Corgi means by an account's dir, when it is
+# not the profile folder itself. For Pi that is PI_CODING_AGENT_DIR, which
+# aprofile's wrapper sets to <profile>/agent: Corgi installs its extension and
+# runs Pi there.
+ACCOUNT_SUBDIR = {"pi": "agent"}
+
 READONLY_OWNER = "aprofile"
 
 
@@ -106,6 +112,18 @@ def labels(label: str, harness: str, name: str) -> tuple:
     return text, text
 
 
+def account_dir(profile: dict) -> str:
+    """The folder Corgi gets as the account's dir."""
+    subdir = ACCOUNT_SUBDIR.get(profile["harness"])
+    return os.path.join(profile["config_dir"], subdir) if subdir else profile["config_dir"]
+
+
+def profile_dirs(profiles: list) -> set:
+    """Every folder an account of these profiles may name: the account's own and
+    the profile folder, which an older push or a hand-registered account names."""
+    return {account_dir(p) for p in profiles} | {p["config_dir"] for p in profiles}
+
+
 def account(profile: dict) -> dict:
     """One Corgi account for one aprofile profile."""
     base, suffix = labels(profile.get("label", ""), profile["harness"], profile["name"])
@@ -115,7 +133,7 @@ def account(profile: dict) -> dict:
     profile_yolo = bool(profile.get("yolo"))
     definition = {
         "provider": profile["harness"],
-        "dir": profile["config_dir"],
+        "dir": account_dir(profile),
         "label": base,
         "command": [profile["wrapper_path"]],
     }
@@ -152,8 +170,9 @@ def build_inventory(doc: dict, current: dict, previously_owned: list) -> dict:
     previous push) are replaced by the document's accounts, which drops the
     ones whose profile is no longer marked. Every other account is kept.
     """
-    owned = {f"{p['harness']}/{p['name']}": account(p) for p in accepted_profiles(doc)}
-    owned_dirs = {a["dir"] for a in owned.values()} | set(previously_owned)
+    profiles = accepted_profiles(doc)
+    owned = {f"{p['harness']}/{p['name']}": account(p) for p in profiles}
+    owned_dirs = profile_dirs(profiles) | set(previously_owned)
     kept = {
         key: value
         for key, value in (current.get("accounts") or {}).items()
@@ -223,7 +242,7 @@ def main(argv: list) -> int:
                 return 1
             warn("--force given, pushing anyway.")
     else:
-        doc_dirs = {p["config_dir"] for p in accepted_profiles(doc)}
+        doc_dirs = profile_dirs(accepted_profiles(doc))
         replaced = sorted(
             key for key, value in current["accounts"].items() if value.get("dir") in doc_dirs
         )
@@ -241,7 +260,7 @@ def main(argv: list) -> int:
         return result.returncode
 
     write_json(last_push_path, inventory)
-    write_json(owned_path, sorted({p["config_dir"] for p in accepted_profiles(doc)}))
+    write_json(owned_path, sorted({account_dir(p) for p in accepted_profiles(doc)}))
     return 0
 
 
