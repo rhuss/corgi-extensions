@@ -1,0 +1,4 @@
+version = 1
+id = "cross-messages"
+description = "Lets agent sessions on **other machines** send messages to sessions here, after you allow it."
+entry = "main.mjs"

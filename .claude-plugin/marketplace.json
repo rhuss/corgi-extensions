@@ -8,7 +8,7 @@
     {
       "name": "corgi-extensions",
       "source": "./",
-      "description": "Agent skills for Corgi: recall what other sessions concluded and hand work to the session that owns an area"
+      "description": "Agent skills for Corgi: recall what other sessions concluded, hand work to the session that owns an area, and message sessions on other machines"
     }
   ]
 }

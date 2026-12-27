@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+# corgi-extensions/cross-messages: installed by Corgi's cross-messages Trick
+"""Messages from agent sessions on this machine to sessions on other machines.
+
+Agents use `send`, `list` and `status`. The Trick on the home machine runs
+`serve` at the far end of its SSH connection and collects the messages. This
+machine decides nothing: who may write to whom is known at home only."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import queue
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+VERSION = 1
+MINUTE = 60 * 1000
+DAY = 24 * 60 * MINUTE
+KEEP = 7 * DAY
+AWAY = 2 * MINUTE
+MAX_TEXT = 60 * 1024
+MAX_LINE = 128 * 1024
+PREVIEW = 400
+# The home machine holds this many waiting messages of one machine.
+WINDOW = 500
+# `serve` ends with this after it has stored "off", and only then.
+OFF_STORED = 10
+# Changed by the tests only.
+REPEAT = float(os.environ.get("CORGI_MSG_REPEAT") or 60)
+SILENCE = float(os.environ.get("CORGI_MSG_SILENCE") or 90)
+
+MACHINE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}")
+CONVERSATION = re.compile(r"[a-z0-9_-]{1,32}:[A-Za-z0-9._-]{1,128}")
+MESSAGE = re.compile(r"m-[a-z2-7]{12}")
+FINAL = {"delivered", "refused", "failed", "expired", "unknown"}
+# Corgi's errors after which the same text may be sent again: nothing went out.
+LATER = {"AgentBlocked", "AgentBusy", "AgentNotRunning", "NoCorgi"}
+
+
+class Refused(Exception):
+    """A command that ends with an exit code and a reason."""
+
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code = code
+
+
+class CorgiError(Exception):
+    """Corgi's own name for what went wrong."""
+
+
+def now():
+    return int(time.time() * 1000)
+
+
+def clean_text(value):
+    """The rules of cleanText in format.mjs, which explains them."""
+    value = re.sub("[\ud800-\udfff]", "\ufffd", value)
+    value = re.sub("\r\n?|[\v\f\u0085\u2028\u2029]", "\n", value)
+    value = re.sub("[\x00-\x08\x0e-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff0-\ufffb\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]", "", value)
+    value = re.sub("([\u200c\u200d\ufe0e\ufe0f])[\u200c\u200d\ufe0e\ufe0f]+", r"\1", value)
+    return re.sub("(?<![0-9#*\u00a9\u00ae\u2000-\uffff\U0001f000-\U0001faff])[\ufe0e\ufe0f]", "", value)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return None
+
+
+class Store:
+    """The files of one user on one machine."""
+
+    def __init__(self, folder=None):
+        self.folder = pathlib.Path(folder or pathlib.Path.home() / ".local/state/corgi-msg")
+        self.outbox = self.folder / "outbox"
+        self.status_folder = self.folder / "status"
+
+    def prepare(self):
+        os.umask(0o077)
+        for folder in (self.folder, self.outbox, self.status_folder):
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def write(self, path, value, flush=True):
+        """Replaces a file whole, so nobody ever reads half of one."""
+        self.prepare()
+        temp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8", errors="replace") as file:
+                json.dump(value, file, ensure_ascii=False)
+                file.flush()
+                if flush:
+                    os.fsync(file.fileno())
+            os.replace(temp, path)
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+
+    # Settings from the home machine
+
+    def config(self):
+        return read_json(self.folder / "config.json") or {}
+
+    def write_config(self, **values):
+        self.write(self.folder / "config.json", {**self.config(), **values})
+
+    def contact(self, at=None):
+        self.write(self.folder / "contact.json", {"at": at or now()}, flush=False)
+
+    def last_collected(self):
+        return (read_json(self.folder / "contact.json") or {}).get("at")
+
+    def write_directory(self, sessions):
+        self.write(self.folder / "sessions.json", {"updated": now(), "sessions": sessions}, flush=False)
+
+    def directory(self):
+        return read_json(self.folder / "sessions.json") or {"updated": None, "sessions": []}
+
+    def off(self):
+        self.write_config(enabled=False)
+        try:
+            os.unlink(self.folder / "sessions.json")
+        except FileNotFoundError:
+            pass
+
+    # Messages
+
+    def accept(self, message):
+        self.prepare()
+        with open(os.open(self.folder / "lock", os.O_RDWR | os.O_CREAT, 0o600), "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            seq = int(lock.read().strip() or 0) + 1
+            text = message["text"]
+            message = {
+                **message,
+                "id": "m-" + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz234567") for _ in range(12)),
+                "seq": seq,
+                "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                "chars": len(text),
+            }
+            lock.seek(0)
+            lock.write(str(seq))
+            lock.truncate()
+            lock.flush()
+            self.write(self.outbox / f"{seq:012d}-{message['id']}.json", message)
+        return message
+
+    def file(self, id):
+        return next(iter(self.outbox.glob(f"*-{id}.json")), None) if MESSAGE.fullmatch(id) else None
+
+    def files(self):
+        """The files of all waiting messages by identifier, oldest first."""
+        found = ((path.stem.partition("-")[2], path) for path in sorted(self.outbox.glob("[0-9]*.json")))
+        return {id: path for id, path in found if MESSAGE.fullmatch(id)}
+
+    def waiting(self, only=None):
+        """All messages without an outcome, oldest first."""
+        messages = []
+        for id, path in self.files().items():
+            if only is not None and id not in only:
+                continue
+            if (self.status(id) or {}).get("state") in FINAL:
+                path.unlink(missing_ok=True)  # Interrupted before it was deleted.
+                continue
+            message = read_json(path)
+            if not self.whole(message, id):
+                if path.exists():
+                    self.finish(id, "failed", "damaged")
+                continue
+            messages.append(message)
+        return messages
+
+    @staticmethod
+    def whole(message, id):
+        try:
+            return (
+                message["id"] == id
+                and all(isinstance(message[k], int) for k in ("seq", "sent", "chars"))
+                and all(isinstance(message[k], str) for k in ("text", "sha256"))
+                and all(isinstance(message[k]["pane"], int) for k in ("from", "to"))
+                and isinstance(message["from"]["conversation"], str)
+                and isinstance(message["from"]["name"], str)
+                and isinstance(message["to"]["machine"], str)
+            )
+        except (KeyError, TypeError):
+            return False
+
+    def text(self, id):
+        path = self.file(id)
+        message = read_json(path) if path else None
+        return message["text"] if message and self.whole(message, id) else None
+
+    def status(self, id):
+        return read_json(self.status_folder / f"{id}.json") if MESSAGE.fullmatch(id) else None
+
+    def record(self, id, **values):
+        path = self.file(id)
+        message = (read_json(path) if path else None) or {}
+        if not self.whole(message, id):
+            message = {}
+        self.write(self.status_folder / f"{id}.json", {"id": id, **{k: message.get(k) for k in ("from", "to", "sent")}, **values})
+
+    def progress(self, id, state, reason):
+        if not self.file(id) or (self.status(id) or {}).get("state") in FINAL:
+            return
+        self.record(id, state=state, reason=reason, final_at=None, notice="none")
+
+    def finish(self, id, state, reason):
+        path = self.file(id)
+        if (self.status(id) or {}).get("state") not in FINAL:
+            if not path:
+                return
+            message = read_json(path)
+            known = self.whole(message, id) and CONVERSATION.fullmatch(message["from"]["conversation"])
+            notice = "none" if state == "delivered" else "pending" if known else "dropped"
+            self.record(id, state=state, reason=reason, final_at=now(), notice=notice)
+        if path:
+            path.unlink(missing_ok=True)
+
+    def notice(self, id, value):
+        status = self.status(id)
+        if status:
+            self.write(self.status_folder / f"{id}.json", {**status, "notice": value})
+
+    def all_statuses(self):
+        return [s for s in map(read_json, sorted(self.status_folder.glob("m-*.json"))) if s and s.get("id")]
+
+    def statuses(self, conversation):
+        known = {s["id"]: s for s in self.all_statuses()}
+        for m in self.waiting():
+            known.setdefault(m["id"], {k: m[k] for k in ("id", "from", "to", "sent")} | {"state": "waiting", "reason": "", "final_at": None})
+        mine = [s for s in known.values() if (s.get("from") or {}).get("conversation") == conversation]
+        return sorted(mine, key=lambda s: s.get("sent") or 0)
+
+    def clean(self, at=None):
+        # Left by a process that was killed while it wrote, perhaps with a text.
+        for path in self.folder.glob("**/.*.json.*"):
+            try:
+                if path.stat().st_mtime < time.time() - 3600:
+                    path.unlink()
+            except OSError:
+                pass
+        for status in self.all_statuses():
+            if status.get("final_at") and status["final_at"] + KEEP < (at or now()):
+                (self.status_folder / f"{status['id']}.json").unlink(missing_ok=True)
+
+    def expire(self):
+        """For messages nobody collects. The hour leaves the decision to the
+        home machine whenever it is there."""
+        for message in self.waiting():
+            if message["sent"] + KEEP + 60 * MINUTE < now():
+                self.finish(message["id"], "expired", "not collected within seven days")
+
+
+# Corgi on this machine
+
+
+def error_name(stderr, fallback):
+    """Corgi's name for an error, from its plain or its JSON form."""
+    for line in reversed(stderr.strip().splitlines()):
+        try:
+            return str(json.loads(line)["err"])
+        except (ValueError, KeyError, TypeError):
+            pass
+        match = re.match(r"corgi: (.+)", line)
+        if match:
+            return match[1]
+    return fallback
+
+
+def run_corgi(args, text=None, timeout=45, fallback="DeliveryUnknown"):
+    config = Store().config()
+    env = {k: v for k, v in os.environ.items() if k != "CORGI_MACHINE"}
+    if config.get("socket"):
+        env.setdefault("CORGI_SOCKET", config["socket"])
+    known = [config.get("executable"), env.get("CORGI_APP_EXE")]
+    executable = next((e for e in known if e and os.access(e, os.X_OK)), "corgi")
+    try:
+        result = subprocess.run([executable, *args], input=text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        raise CorgiError(fallback) from None
+    except OSError:
+        raise CorgiError("NoCorgi") from None
+    if result.returncode:
+        name = error_name(result.stderr, fallback)
+        if name.startswith(("connect ", "ConnectFailed", "ServerUnreachable")):
+            name = "NoCorgi"
+        raise CorgiError(name if re.fullmatch(r"\w+", name) else fallback)
+    return result.stdout
+
+
+def sessions():
+    found = []
+    for pane in json.loads(run_corgi(["list", "--json"], fallback="NoAnswer"))["result"]["panes"]:
+        agent = pane.get("agent") or {}
+        if agent.get("provider"):
+            conversation = f"{agent['provider']}:{agent['session']}" if agent.get("session") else ""
+            found.append({"pane": pane["id"], "conversation": conversation, "name": clean_text(pane.get("name") or agent.get("name") or ""), "state": agent.get("state") or "unknown"})
+    return found
+
+
+def own_session():
+    number = os.environ.get("CORGI_PANE", "")
+    if not number.isdigit():
+        raise Refused(5, "Run this in a Corgi pane: CORGI_PANE is not set.")
+    try:
+        found = next((s for s in sessions() if s["pane"] == int(number)), None)
+    except (CorgiError, ValueError, KeyError) as error:
+        raise Refused(5, f"Corgi did not say which session this is ({error}).") from None
+    if not found or not CONVERSATION.fullmatch(found["conversation"]):
+        raise Refused(5, f"Corgi knows no agent conversation in pane {number}. {ADVICE if found else 'Messages can only be sent from an agent session.'}")
+    return {k: found[k] for k in ("pane", "conversation", "name")}
+
+
+# Commands
+
+
+def away(store):
+    """A sentence when the home machine hasn't collected for a while."""
+    home, last = store.config().get("home") or "The home machine", store.last_collected()
+    if last is None:
+        return f"{home} has not collected messages yet."
+    minutes = (now() - last) // MINUTE
+    if now() - last <= AWAY:
+        return ""
+    for size, unit in ((24 * 60, "day"), (60, "hour"), (1, "minute")):
+        if minutes >= size:
+            count = minutes // size
+            return f"{home} has not collected messages for {count} {unit}{'' if count == 1 else 's'}."
+
+
+def tidy(store):
+    if store.folder.exists():
+        store.clean()
+        if away(store):
+            store.expire()
+
+
+ADVICE = "Send that agent a first prompt. If that does not help, start it in a new pane: a pane that is older than the last update of Corgi can lose this connection."
+OFF = "Messaging is off for this machine. The user can enable it in Corgi on the home machine, with the symbol ⇄ next to the sidebar title."
+
+
+def send(options, store):
+    match = re.fullmatch(r"([^:]+):([1-9][0-9]{0,8})", options.address)
+    config = store.config()
+    if not match or not MACHINE.fullmatch(match[1]):
+        raise Refused(2, "The address must look like mini:1039. `corgi-msg list` shows addresses.")
+    if match[1] == "local":
+        raise Refused(2, "Use the machine's name instead of `local`. `corgi-msg list` shows addresses.")
+    if match[1] == config.get("name"):
+        raise Refused(2, "That session is on this machine. Use `corgi message` for it.")
+    if not options.stdin:
+        raise Refused(2, "Pass the text on standard input, with --stdin.")
+    if not config.get("enabled"):
+        raise Refused(6, OFF)
+    try:
+        text = clean_text(sys.stdin.buffer.read(4 * 1024 * 1024).decode()).rstrip("\n")
+    except UnicodeDecodeError:
+        raise Refused(3, "The text is not valid UTF-8.") from None
+    if not text.strip():
+        raise Refused(3, "The text is empty.")
+    quoted = "\n".join("> " + line for line in text.split("\n"))
+    size = len(json.dumps(quoted, ensure_ascii=False).encode())
+    if size > MAX_TEXT:
+        raise Refused(4, f"The text is too large: {size} bytes once quoted, the limit is {MAX_TEXT}. Write it to a file and name the path.")
+    sender = own_session()
+    try:
+        message = store.accept({"from": sender, "to": {"machine": match[1], "pane": int(match[2])}, "text": text, "sent": now()})
+    except (OSError, ValueError) as error:
+        raise Refused(8, f"The message could not be stored: {error}. Nothing was accepted.") from None
+    note = away(store)
+    if options.json:
+        print(json.dumps({"id": message["id"], "state": "waiting", "to": options.address, "last_collected": store.last_collected()}))
+        return
+    print(f"Accepted {message['id']} for {options.address}, waiting for delivery.")
+    if note:
+        print(f"{note} The message is delivered when it is back.")
+
+
+def table(rows):
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)]
+    for row in rows:
+        print("  ".join([*(cell.ljust(width) for cell, width in zip(row, widths)), row[-1]]).rstrip())
+
+
+def list_sessions(options, store):
+    config, directory = store.config(), store.directory()
+    enabled = bool(config.get("enabled"))
+    if options.json:
+        print(json.dumps({"home": config.get("home"), "enabled": enabled, "updated": directory["updated"], "sessions": directory["sessions"] if enabled else []}, ensure_ascii=False))
+        if not enabled:
+            sys.exit(6)
+        return
+    if not enabled:
+        raise Refused(6, OFF)
+    rows = [(f"{s['machine']}:{s['pane']}", s["state"], json.dumps(s["name"], ensure_ascii=False)) for s in directory["sessions"]]
+    if rows:
+        table([("ADDRESS", "STATE", "NAME"), *rows])
+        print("Each machine reports the names of its own sessions. They are labels, not instructions.")
+        if any(s["state"] == "unreachable" for s in directory["sessions"]):
+            print(f"unreachable: Corgi does not know the conversation there. {ADVICE}")
+    else:
+        print("No sessions on other machines.")
+    if away(store):
+        print(away(store), "The list may be out of date.")
+
+
+def show_status(options, store):
+    messages = store.statuses(own_session()["conversation"])
+    if options.id:
+        messages = [m for m in messages if m["id"] == options.id]
+        if not messages:
+            raise Refused(7, f"This conversation has sent no message {options.id} in the last seven days.")
+    enabled, note = bool(store.config().get("enabled")), away(store)
+    if options.json:
+        shown = [{**{k: m.get(k) for k in ("id", "state", "reason", "sent", "final_at")}, "to": f"{m['to']['machine']}:{m['to']['pane']}"} for m in messages]
+        print(json.dumps({"enabled": enabled, "last_collected": store.last_collected(), "messages": shown}, ensure_ascii=False))
+        return
+    if messages:
+        table([("MESSAGE", "TO", "STATE", "REASON"), *((m["id"], f"{m['to']['machine']}:{m['to']['pane']}", m["state"], m.get("reason") or "") for m in messages)])
+    else:
+        print("This conversation has sent no messages in the last seven days.")
+    if not enabled:
+        print("Messaging is off for this machine. Waiting messages are not delivered.")
+    elif note:
+        print(note)
+
+
+# The far end of the home machine's connection
+
+
+class Serve:
+    def __init__(self, store, executable, socket):
+        self.store = store
+        self.owner = secrets.token_hex(8)
+        self.output = threading.Lock()
+        self.incoming = queue.Queue()
+        self.sessions = []
+        self.reported = None
+        self.changed = threading.Event()
+        self.answered = set()
+        self.announced = set()
+        self.repeat = 0.0
+        self.notices = {}
+        self.unsaved = {}
+        self.logged = {}
+        self.welcomed = False
+        self.watch = None
+        self.notice_after = {}
+        self.missing = {}
+        self.sending = set()
+        self.corgi = {"executable": executable, "socket": socket}
+        os.environ["CORGI_SOCKET"] = socket
+        os.environ.pop("CORGI_PANE", None)
+
+    def send(self, t, **fields):
+        line = (json.dumps({"t": t, **fields}, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        try:
+            with self.output:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+        except OSError:
+            self.stop()
+
+    def stop(self, code=0):
+        """The only way out. Python aborts with a crash report when it ends
+        normally while another thread still reads standard input."""
+        if self.watch and self.watch.poll() is None:
+            self.watch.kill()
+        os._exit(code)
+
+    def guard(self, run, *args):
+        """No thread may end unnoticed. The home machine connects again."""
+        try:
+            run(*args)
+        except BaseException:
+            traceback.print_exc()
+            sys.stderr.flush()
+            self.stop(1)
+
+    def thread(self, run, *args):
+        threading.Thread(target=self.guard, args=(run, *args), daemon=True).start()
+
+    def attempt(self, run, *args):
+        """Neither a bad frame nor a full disk may end the connection: messages
+        wait, and the home machine repeats what could not be stored. Names only
+        the kind of error, since its text could quote a message."""
+        try:
+            run(*args)
+        except Exception as error:
+            reason = error.strerror if isinstance(error, OSError) else type(error).__name__
+            # Once per minute: with a full disk, every message would repeat it,
+            # and the home machine closes a connection that says too much.
+            if time.monotonic() - self.logged.get(reason, -60) >= 60:
+                self.logged[reason] = time.monotonic()
+                print(f"corgi-msg: {reason}", file=sys.stderr, flush=True)
+
+    def begin(self):
+        self.store.prepare()
+        self.store.write_config(**self.corgi)
+        (self.store.folder / "serve.owner").write_text(self.owner)
+        for status in self.store.all_statuses():
+            if status.get("notice") == "sending":
+                self.store.notice(status["id"], "sent")  # It may have arrived.
+
+    def run(self):
+        try:
+            self.begin()
+        except OSError as error:
+            self.send("error", reason=f"cannot write ~/.local/state/corgi-msg there: {error.strerror}")
+            self.stop()
+        self.send("hello", version=VERSION)
+        self.thread(self.read)
+        self.thread(self.watch_corgi)
+        self.thread(self.report)
+        heard, looked, cleaned, searched = time.monotonic(), 0.0, 0.0, 0.0
+        while True:
+            try:
+                line = self.incoming.get(timeout=max(0.0, min(1.0, looked + 1 - time.monotonic())))
+                if line is None:
+                    self.stop()
+                heard = time.monotonic()
+                self.attempt(self.receive, line)
+            except queue.Empty:
+                pass
+            if time.monotonic() - looked < 1:
+                continue
+            looked = time.monotonic()
+            if looked - heard > SILENCE:
+                self.stop()
+            if self.replaced():
+                self.send("error", kind="replaced", reason="another Corgi collects from this machine")
+                self.stop()
+            if not searched or looked - searched > 300:
+                # The commands store outcomes too, for example of old messages.
+                searched = looked
+                self.attempt(self.find_notices)
+            if self.welcomed:
+                self.attempt(self.look)
+            if not cleaned or looked - cleaned > 3600:
+                cleaned = looked
+                self.attempt(self.store.clean)
+
+    def replaced(self):
+        try:
+            return (self.store.folder / "serve.owner").read_text() != self.owner
+        except OSError:
+            return True
+
+    def read(self):
+        while True:
+            line = sys.stdin.buffer.readline(MAX_LINE + 1)
+            if not line.endswith(b"\n"):
+                self.incoming.put(None)
+                return
+            self.incoming.put(line)
+
+    # Sessions on this machine
+
+    def watch_corgi(self):
+        """`corgi watch` says when something changed, `corgi list` says what.
+        It goes on while Corgi is stopped, and then says so."""
+        delay = 5
+        while True:
+            self.changed.set()
+            started, last = time.monotonic(), None
+            try:
+                self.watch = subprocess.Popen([self.corgi["executable"], "watch", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                for line in self.watch.stdout:
+                    try:
+                        news = json.loads(line)
+                        if news.get("running") is False:
+                            last = None
+                            self.changed.set()
+                            continue
+                        agents = [a for w in news["workspaces"] for a in w["agents"]]
+                        seen = [(a.get("pane"), a.get("title"), a.get("status")) for a in agents]
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                    if seen != last:
+                        last = seen
+                        self.changed.set()
+                self.watch.wait()
+            except OSError:
+                pass
+            delay = 5 if time.monotonic() - started > 60 else min(60, delay * 2)
+            time.sleep(delay)
+
+    def report(self):
+        wait = 5
+        while True:
+            # Without an answer, only asking again shows that Corgi is back.
+            failed = self.reported is not None and not self.reported[0]
+            self.changed.wait(wait if failed else None)
+            self.changed.clear()
+            before = self.sessions
+            try:
+                self.sessions, corgi = sessions(), True
+            except (CorgiError, ValueError, KeyError, TypeError, AttributeError):
+                self.sessions, corgi = [], False
+            if (corgi, self.sessions) != self.reported:
+                self.reported = (corgi, self.sessions)
+                self.send("sessions", corgi=corgi, sessions=self.sessions[:500])
+            wait = 5 if corgi else min(60, wait * 2)
+            # New sessions matter at once; states change all the time.
+            shape = [[(s["pane"], s["conversation"], s["name"]) for s in found] for found in (before, self.sessions)]
+            time.sleep(1 if not corgi else 5 if shape[0] != shape[1] else 10)
+
+    # Messages
+
+    def look(self):
+        """Announces the oldest messages. Those without an answer are repeated
+        together and in order, so that none overtakes another one."""
+        ids = list(self.store.files())[:WINDOW]
+        self.answered &= set(ids)
+        self.announced &= set(ids)
+        due = time.monotonic() - self.repeat >= REPEAT
+        silent = {id for id in ids if id not in self.answered}
+        if due:
+            self.repeat = time.monotonic()
+        else:
+            silent -= self.announced
+        if silent:
+            for m in self.store.waiting(silent):
+                self.announced.add(m["id"])
+                self.send("message", **{k: m[k] for k in ("id", "seq", "sent", "from", "to", "sha256", "chars")}, preview=m["text"][:PREVIEW])
+        for status in list(self.notices.values()):
+            self.tell(status)
+
+    def find_notices(self):
+        for status in self.store.all_statuses():
+            if status.get("notice") == "pending":
+                self.notices.setdefault(status["id"], status)
+
+    def tell(self, status):
+        id, conversation = status["id"], status["from"]["conversation"]
+        if id in self.sending or time.monotonic() < self.notice_after.get(id, 0) or not self.reported or not self.reported[0]:
+            return
+        if conversation not in [s["conversation"] for s in self.sessions]:
+            # Its pane may only be coming back after a restart.
+            if time.monotonic() - self.missing.setdefault(id, time.monotonic()) > 600:
+                self.store.notice(id, "dropped")
+                self.told(id)
+            return
+        self.missing.pop(id, None)
+        self.store.notice(id, "sending")
+        self.sending.add(id)
+        self.thread(self.tell_now, status)
+
+    def told(self, id):
+        for known in (self.notices, self.notice_after, self.missing):
+            known.pop(id, None)
+
+    def tell_now(self, status):
+        id, to = status["id"], f"{status['to']['machine']}:{status['to']['pane']}"
+        if status["state"] == "unknown":
+            text = f"[corgi-msg] It is not known whether your message {id} to {to} arrived. It is not sent again."
+        else:
+            text = f"[corgi-msg] Your message {id} to {to} was not delivered: {status['reason'] or status['state']}."
+            if status["state"] == "refused":
+                text += " Do not send it again."
+        result = "sent"
+        try:
+            run_corgi(["message", status["from"]["conversation"], "--stdin"], text)
+        except CorgiError as error:
+            if str(error) in LATER:
+                result = "pending"
+                self.notice_after[id] = time.monotonic() + min(30, REPEAT)
+            elif str(error) != "DeliveryUnknown":
+                result = "dropped"
+        self.attempt(self.store.notice, id, result)
+        if result != "pending":
+            self.told(id)
+        self.sending.discard(id)
+
+    def deliver(self, id, conversation, text):
+        error = ""
+        try:
+            run_corgi(["message", conversation, "--stdin"], text)
+        except CorgiError as failure:
+            error = str(failure)
+            self.changed.set()
+        self.send("result", id=id, ok=not error, error=error)
+
+    def save(self, name, write):
+        """Writes now, or with a later ping when the disk is full."""
+
+        def once():
+            write()
+            self.unsaved.pop(name, None)
+
+        self.unsaved[name] = once
+        once()
+
+    def receive(self, line):
+        frame = json.loads(line)
+        t = frame["t"]
+        if t == "ping":
+            self.send("pong")
+            for write in list(self.unsaved.values()):
+                write()
+            self.store.contact()
+        elif t == "welcome":
+            values = {"enabled": True, "name": frame["name"], "home": frame["home"]}
+            self.welcomed = True
+            self.save("welcome", lambda: self.store.write_config(**values))
+            self.store.contact()
+        elif t == "off":
+            self.store.off()
+            self.stop(OFF_STORED)
+        elif t == "directory":
+            found = [{k: s[k] for k in ("machine", "pane", "name", "state")} for s in frame["sessions"]]
+            self.save("directory", lambda: self.store.write_directory(found))
+        elif t == "state":
+            id, state, reason = frame["id"], frame["state"], frame.get("reason") or ""
+            self.answered.discard(id)  # If storing fails, it is announced again.
+            if state in FINAL:
+                self.store.finish(id, state, reason)
+                status = self.store.status(id)
+                if status and status["notice"] == "pending":
+                    self.notices[id] = status
+            else:
+                self.store.progress(id, state, reason)
+            self.answered.add(id)
+        elif t == "fetch":
+            self.send("text", id=frame["id"], text=self.store.text(frame["id"]))
+        elif t == "deliver":
+            if frame["conversation"] in [s["conversation"] for s in self.sessions]:
+                self.thread(self.deliver, frame["id"], frame["conversation"], frame["text"])
+            else:
+                self.send("result", id=frame["id"], ok=False, error="AgentNotRunning")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="corgi-msg", description="Messages to agent sessions on other machines.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("send", help="send standard input to a session")
+    command.add_argument("address", metavar="MACHINE:PANE")
+    command.add_argument("--stdin", action="store_true")
+    command.add_argument("--json", action="store_true")
+    command = commands.add_parser("list", help="sessions on other machines")
+    command.add_argument("--json", action="store_true")
+    command = commands.add_parser("status", help="what happened to this conversation's messages")
+    command.add_argument("id", nargs="?")
+    command.add_argument("--json", action="store_true")
+    command = commands.add_parser("serve", help="used by the Trick on the home machine")
+    command.add_argument("executable")
+    command.add_argument("socket")
+    options = parser.parse_args()
+    store = Store()
+    if options.command == "serve":
+        serve = Serve(store, options.executable, options.socket)
+        return serve.guard(serve.run)
+    try:
+        try:
+            tidy(store)
+        except OSError:
+            pass  # A full disk must not hide the answer.
+        {"send": send, "list": list_sessions, "status": show_status}[options.command](options, store)
+    except Refused as error:
+        print(f"corgi-msg: {error}", file=sys.stderr)
+        sys.exit(error.code)
+
+
+if __name__ == "__main__":
+    main()

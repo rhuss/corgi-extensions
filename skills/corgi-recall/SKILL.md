@@ -56,7 +56,9 @@ workspace, name and recency before reading anything.
 Say which conversation you chose and why. When no candidate clearly fits, or
 two fit equally, list the best ones and ask the user instead of guessing.
 A candidate listed for another machine may not be searchable here; say so
-when you could not read it.
+when you could not read it. For live sessions on another machine, run the same
+command with `corgi --machine NAME list --json` (`corgi machine list` has the
+names), or `~/.local/bin/corgi-msg list` when this machine has that command.
 
 ## Read cheaply
 
@@ -122,6 +124,23 @@ The confirmed draft.
 Reply with: corgi message 12 --stdin
 CORGI_HANDOVER_END
 ```
+
+### To a session on another machine
+
+A bare pane number means a different pane there, so both the command and the
+reply address change:
+
+- From a machine that lists the other one in `corgi machine list`: send with
+  `corgi --machine NAME message 31 --stdin`. Read `~/.local/state/corgi-msg/home.json`.
+  If its `machines` contain NAME, end the draft with
+  `Reply with: ~/.local/bin/corgi-msg send HOME:12 --stdin`, where HOME is its
+  `name` and 12 your own pane number. Tell the user that the first answer waits
+  until they allow it in Corgi.
+- From a machine with `~/.local/bin/corgi-msg`: send with
+  `~/.local/bin/corgi-msg send NAME:31 --stdin`, without a reply line. The
+  receiver gets one that works. Report the outcome from `corgi-msg status`.
+- Otherwise (no such file, or NAME isn't in it): write `Reply to the user; this
+  sender can't receive messages from your machine.` instead.
 
 Report the outcome in plain words: delivered, queued while it works,
 `PaneAsleep` (hibernated), `NoAgent`, `AgentBlocked` (waiting on a prompt),

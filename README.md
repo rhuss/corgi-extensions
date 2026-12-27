@@ -17,6 +17,7 @@ Each folder under `adapters/` is one adapter: a command another tool runs with i
 | Trick | What it does |
 | --- | --- |
 | [account-colors](tricks/account-colors) | Colors the sidebar marker of each agent by its account, using the profile's color for aprofile accounts |
+| [cross-messages](tricks/cross-messages) | Lets agent sessions on other machines send messages to sessions here, after you allow it |
 
 ### Install
 
@@ -37,6 +38,7 @@ Each folder under `skills/` is one agent skill. They call the `corgi` CLI, so th
 | Skill | What it does |
 | --- | --- |
 | [corgi-recall](skills/corgi-recall) | Recalls what earlier or other sessions concluded, with sources, and hands a task to the live session that owns an area after you confirm |
+| [corgi-messages](skills/corgi-messages) | Sends messages from a remote machine to sessions on other machines, together with the cross-messages trick |
 
 ### Install in Claude Code
 

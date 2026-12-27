@@ -1,0 +1,90 @@
+{
+ "about": "Examples for cleanText in format.mjs and clean_text in corgi-msg. The tests of both read them.",
+ "texts": [
+  {
+   "why": "plain text stays",
+   "value": "a \"b\" $(c)\n\t\u00e4\u20ac\ud83d\ude00",
+   "clean": "a \"b\" $(c)\n\t\u00e4\u20ac\ud83d\ude00"
+  },
+  {
+   "why": "Windows and old Mac line breaks",
+   "value": "a\r\nb\rc",
+   "clean": "a\nb\nc"
+  },
+  {
+   "why": "other line breaks",
+   "value": "a\u2028b\u2029c\u0085d\u000be\ff",
+   "clean": "a\nb\nc\nd\ne\nf"
+  },
+  {
+   "why": "terminal sequences",
+   "value": "a\u001b[201~b\u0000c\u007f\u009bd",
+   "clean": "a[201~bcd"
+  },
+  {
+   "why": "direction marks",
+   "value": "a\u202eb\u2066c\u200fd\u061ce",
+   "clean": "abcde"
+  },
+  {
+   "why": "tag characters mirror ASCII",
+   "value": "ok\udb40\udc49\udb40\udc47\udb40\udc4e\udb40\udc4f\udb40\udc52\udb40\udc45",
+   "clean": "ok"
+  },
+  {
+   "why": "zero-width characters",
+   "value": "a\u200bb\u2060c\ufeffd\u00ade",
+   "clean": "abcde"
+  },
+  {
+   "why": "more variation selectors",
+   "value": "a\udb40\udd00b",
+   "clean": "ab"
+  },
+  {
+   "why": "a family emoji keeps its joiners",
+   "value": "\ud83d\udc69\u200d\ud83d\udc69\u200d\ud83d\udc67",
+   "clean": "\ud83d\udc69\u200d\ud83d\udc69\u200d\ud83d\udc67"
+  },
+  {
+   "why": "a heart keeps its variation selector",
+   "value": "\u2764\ufe0f",
+   "clean": "\u2764\ufe0f"
+  },
+  {
+   "why": "a rainbow flag keeps both",
+   "value": "\ud83c\udff3\ufe0f\u200d\ud83c\udf08",
+   "clean": "\ud83c\udff3\ufe0f\ud83c\udf08"
+  },
+  {
+   "why": "runs of invisible characters could carry a text",
+   "value": "a\ufe01\ufe02\ufe03\u200d\u200cb",
+   "clean": "a\u200db"
+  },
+  {
+   "why": "Persian keeps its non-joiner",
+   "value": "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",
+   "clean": "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+  },
+  {
+   "why": "other characters without a shape",
+   "value": "a\u034fb\u180bc\u17b4d\u115fe\u3164f\uffa0g\ufff9h\ud834\udd73i",
+   "clean": "abcdefghi"
+  },
+  {
+   "why": "a selector after each letter could carry a text",
+   "value": "o\ufe0ek\ufe0f.\ufe0e",
+   "clean": "ok."
+  },
+  {
+   "why": "a keycap keeps its selector",
+   "value": "1\ufe0f\u20e3",
+   "clean": "1\ufe0f\u20e3"
+  },
+  {
+   "why": "two selectors after a letter are no way around that",
+   "value": "a\ufe0e\ufe0eb\ufe0f\ufe0fc",
+   "clean": "abc"
+  }
+ ]
+}

@@ -1,7 +1,7 @@
 {
   "name": "corgi-extensions",
-  "version": "0.1.0",
-  "description": "Agent skills for Corgi: recall what other sessions concluded and hand work to the session that owns an area",
+  "version": "0.2.0",
+  "description": "Agent skills for Corgi: recall what other sessions concluded, hand work to the session that owns an area, and message sessions on other machines",
   "author": {
     "name": "Roland Huß"
   },
