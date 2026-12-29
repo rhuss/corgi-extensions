@@ -6,7 +6,7 @@
 // -> Tricks and `corgi tricks palette` can change.
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const REGISTRY = join(
   process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"),
@@ -65,12 +65,19 @@ export function profileColors(registry = REGISTRY) {
   return cache.colors;
 }
 
+// Pi's account folder is <profile>/agent, so the folder above counts as well.
+function profileColor(directory) {
+  const colors = profileColors(),
+    dir = real(directory);
+  return colors.get(dir) ?? colors.get(dirname(dir));
+}
+
 export function register(on, corgi) {
   const accountColor = corgi.palette.map("accounts");
   on("ui:agent.sidebar", async ({ agent, ui }) => {
     const account = agent.account;
     if (!account) return;
-    const own = account.directory ? profileColors().get(real(account.directory)) : undefined;
+    const own = account.directory ? profileColor(account.directory) : undefined;
     ui.marker(own ?? (await accountColor(account.id)));
   });
 }

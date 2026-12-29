@@ -45,6 +45,15 @@ test("an aprofile folder takes its profile's color, others the palette", async (
   assert.equal(await marker(null), undefined);
 });
 
+// Pi keeps its files in <profile>/agent, and that is the folder Corgi names.
+test("a folder inside a profile takes the profile's color", async () => {
+  writeRegistry("#7BC043", 1500);
+  mkdirSync(join(work, "agent"), { recursive: true });
+  assert.equal(await marker({ id: "a", directory: join(work, "agent") }), "#7BC043");
+  assert.equal(await marker({ id: "b", directory: join(root, "profiles", "claude", "worker") }), "palette:b");
+  assert.equal(await marker({ id: "c", directory: join(root, "profiles", "claude") }), "palette:c");
+});
+
 test("a changed registry is read again", async () => {
   writeRegistry("#7BC043", 2000);
   assert.equal(await marker({ id: "a", directory: work }), "#7BC043");
